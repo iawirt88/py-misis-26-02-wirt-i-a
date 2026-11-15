@@ -6,13 +6,6 @@ def clear_screen():
     command = 'cls' if os.name == 'nt' else 'clear'
     subprocess.run(command, shell=True)
 
-# # рисуем строки
-# def pole():
-#     for row in game:
-#         print(f"| {row[0]:<3} | {row[1]:<3} | {row[2]:<3} | {row[3]:<3} |")
-#         # Рисуем горизонтальный разделитель под каждой строкой
-#         print("-" * 25)
-
 pos = [0, 0]
 
 up = False
