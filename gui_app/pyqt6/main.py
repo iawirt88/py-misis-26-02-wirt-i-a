@@ -1,7 +1,7 @@
 import sys
+import sqlite3
 from pathlib import Path
-import pandas as pd
-import numpy as np
+from contextlib import closing
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
@@ -20,12 +20,120 @@ from PyQt6.QtWidgets import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+DATA_FOLDER = BASE_DIR / 'data'
+IMAGES_FOLDER = DATA_FOLDER / 'images'
+DB_PATH = DATA_FOLDER / 'cards.db'
 
-CSV_FOLDER = BASE_DIR / 'data' / 'cvs_files'
-IMAGES_FOLDER = BASE_DIR / 'data' / 'images'
-
-CSV_FOLDER.mkdir(parents=True, exist_ok=True)
+DATA_FOLDER.mkdir(parents=True, exist_ok=True)
 IMAGES_FOLDER.mkdir(parents=True, exist_ok=True)
+
+
+class DatabaseManager:
+    """СУБД-слой для управления наборами карточек в SQLite."""
+
+    def __init__(self, db_path: Path = DB_PATH):
+        self.db_path = db_path
+        self._init_db()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys = ON;')
+        conn.execute('PRAGMA journal_mode = WAL;')
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._get_connection()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS stacks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL UNIQUE
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cards (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        stack_id INTEGER NOT NULL,
+                        num INTEGER NOT NULL,
+                        card_text TEXT DEFAULT '',
+                        image TEXT DEFAULT '',
+                        true_answ TEXT NOT NULL,
+                        FOREIGN KEY (stack_id) REFERENCES stacks(id) ON DELETE CASCADE
+                    )
+                    """
+                )
+
+    def load_all_stacks(self) -> dict[str, list[dict]]:
+        """Возвращает словарь вида {'Название набора': [список словарей карточек]}."""
+        stacks_data: dict[str, list[dict]] = {}
+        with closing(self._get_connection()) as conn:
+            stacks = conn.execute(
+                'SELECT id, name FROM stacks ORDER BY id ASC'
+            ).fetchall()
+            for stack in stacks:
+                cards = conn.execute(
+                    """
+                    SELECT num, card_text, image, true_answ
+                    FROM cards
+                    WHERE stack_id = ?
+                    ORDER BY num ASC
+                    """,
+                    (stack['id'],),
+                ).fetchall()
+                stacks_data[stack['name']] = [dict(c) for c in cards]
+        return stacks_data
+
+    def sync_all_stacks(self, stacks_data: dict[str, list[dict]]) -> None:
+        """Атомарно синхронизирует состояние всех наборов в БД."""
+        with closing(self._get_connection()) as conn:
+            with conn:
+                # Удаляем наборы, которых больше нет в списке
+                existing_names = set(stacks_data.keys())
+                if existing_names:
+                    placeholders = ','.join('?' for _ in existing_names)
+                    conn.execute(
+                        f'DELETE FROM stacks WHERE name NOT IN ({placeholders})',
+                        tuple(existing_names),
+                    )
+                else:
+                    conn.execute('DELETE FROM stacks')
+
+                # Обновляем или создаем наборы и перезаписываем их карточки
+                for stack_name, cards in stacks_data.items():
+                    conn.execute(
+                        'INSERT OR IGNORE INTO stacks (name) VALUES (?)',
+                        (stack_name,),
+                    )
+                    stack_row = conn.execute(
+                        'SELECT id FROM stacks WHERE name = ?', (stack_name,)
+                    ).fetchone()
+                    stack_id = stack_row['id']
+
+                    # Очищаем старые карточки набора и записываем актуальный порядок
+                    conn.execute(
+                        'DELETE FROM cards WHERE stack_id = ?', (stack_id,)
+                    )
+                    cards_to_insert = [
+                        (
+                            stack_id,
+                            idx + 1,
+                            card.get('card_text', ''),
+                            card.get('image', ''),
+                            card.get('true_answ', ''),
+                        )
+                        for idx, card in enumerate(cards)
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO cards (stack_id, num, card_text, image, true_answ)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        cards_to_insert,
+                    )
 
 
 class ScalableImageLabel(QLabel):
@@ -57,11 +165,11 @@ class ScalableImageLabel(QLabel):
 
 
 class EditCardWindow(QDialog):
-    def __init__(self, name, num, df):
+    def __init__(self, name: str, num: int, cards_list: list[dict]):
         super().__init__()
         self.name = name
         self.number = num
-        self.df = df
+        self.cards_list = cards_list
         self.index = num - 1
         self.image_path = ''
         self.setWindowTitle(f'Карточка №{self.number}')
@@ -89,13 +197,11 @@ class EditCardWindow(QDialog):
         self.card_answ.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.card_answ)
 
+        current_card = self.cards_list[self.index]
         if (
-            pd.notna(self.df.at[self.index, 'card_text'])
-            and str(self.df.at[self.index, 'card_text']) != ''
-            or pd.notna(self.df.at[self.index, 'true_answ'])
-            and str(self.df.at[self.index, 'true_answ']) != ''
-            or pd.notna(self.df.at[self.index, 'image'])
-            and str(self.df.at[self.index, 'image']) != ''
+            current_card.get('card_text')
+            or current_card.get('true_answ')
+            or current_card.get('image')
         ):
             self.setup_data()
 
@@ -106,13 +212,14 @@ class EditCardWindow(QDialog):
         self.setLayout(layout)
 
     def setup_data(self):
-        text_val = self.df.at[self.index, 'card_text']
-        answ_val = self.df.at[self.index, 'true_answ']
-        self.card_text.setText(str(text_val) if pd.notna(text_val) else '')
-        self.card_answ.setText(str(answ_val) if pd.notna(answ_val) else '')
+        current_card = self.cards_list[self.index]
+        text_val = current_card.get('card_text', '')
+        answ_val = current_card.get('true_answ', '')
+        self.card_text.setText(str(text_val) if text_val else '')
+        self.card_answ.setText(str(answ_val) if answ_val else '')
 
-        saved_img = str(self.df.at[self.index, 'image'])
-        if pd.notna(self.df.at[self.index, 'image']) and saved_img != '':
+        saved_img = str(current_card.get('image', '')).strip()
+        if saved_img:
             self.image_path = saved_img
             self.img_label.setPixmap(QPixmap(saved_img))
         else:
@@ -143,26 +250,32 @@ class EditCardWindow(QDialog):
             return
         self.accept()
 
-    def save_card(self):
-        return [self.card_text.text(), self.image_path, self.card_answ.text()]
+    def save_card(self) -> dict:
+        return {
+            'num': self.number,
+            'card_text': self.card_text.text(),
+            'image': self.image_path,
+            'true_answ': self.card_answ.text(),
+        }
 
 
 class EditStackWindow(QDialog):
     card_saved = pyqtSignal()
 
-    def __init__(self, name='', data=None):
+    def __init__(self, name: str = '', data: dict[str, list[dict]] | None = None):
         super().__init__()
         self.name = name
-        self.data = data.copy() if data is not None else pd.DataFrame()
-        if not self.data.empty:
-            self.df = (
-                self.data[self.data['source_file'] == name]
-                .copy()
-                .reset_index(drop=True)
-            )
-        else:
-            self.df = self.data.copy()
-        self.setWindowTitle('Новый набор')
+        # Глубокая копия словаря наборов, чтобы отмена не портила исходные данные
+        self.data = {
+            k: [card.copy() for card in v] for k, v in (data or {}).items()
+        }
+        self.cards_list = (
+            [card.copy() for card in self.data[name]]
+            if name and name in self.data
+            else []
+        )
+
+        self.setWindowTitle('Новый набор' if not name else f'Редактирование: {name}')
         self.resize(450, 500)
         self.layout = QVBoxLayout()
         self.n = 0
@@ -171,10 +284,7 @@ class EditStackWindow(QDialog):
         self.stack_name.setPlaceholderText('Название набора')
         self.stack_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if self.name:
-            clean_name = (
-                self.name[:-4] if self.name.endswith('.csv') else self.name
-            )
-            self.stack_name.setText(clean_name)
+            self.stack_name.setText(self.name)
         self.layout.addWidget(self.stack_name)
 
         self.button_add = QPushButton('+')
@@ -182,10 +292,8 @@ class EditStackWindow(QDialog):
         self.layout.addWidget(self.button_add)
 
         self.cards = QVBoxLayout()
-
-        if not (self.df.empty):
+        if self.cards_list:
             self.setup_data()
-
         self.layout.addLayout(self.cards)
 
         self.save_but = QPushButton('Сохранить')
@@ -201,13 +309,14 @@ class EditStackWindow(QDialog):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
-        self.df = self.df.reset_index(drop=True)
-        self.n = len(self.df)
-        for index, _ in self.df.iterrows():
+
+        self.n = len(self.cards_list)
+        for index, card in enumerate(self.cards_list):
             num = index + 1
-            self.temp = QPushButton(str(num))
-            self.temp.clicked.connect(lambda checked, n=num: self.open_card(n))
-            self.cards.addWidget(self.temp)
+            card['num'] = num
+            temp = QPushButton(str(num))
+            temp.clicked.connect(lambda checked, n=num: self.open_card(n))
+            self.cards.addWidget(temp)
 
     def add_new_card(self):
         self.n += 1
@@ -217,15 +326,18 @@ class EditStackWindow(QDialog):
             'image': '',
             'true_answ': '',
         }
-        self.df = pd.concat([self.df, pd.DataFrame([card])], ignore_index=True)
-        self.open_card(self.n)
+        self.cards_list.append(card)
+        self.open_card(self.n, is_new=True)
 
-    def open_card(self, num):
-        self.opened_card = EditCardWindow(self.stack_name.text(), num, self.df)
+    def open_card(self, num: int, is_new: bool = False):
+        self.opened_card = EditCardWindow(
+            self.stack_name.text(), num, self.cards_list
+        )
         if self.opened_card.exec():
-            self.df.loc[
-                num - 1, ['card_text', 'image', 'true_answ', 'source_file']
-            ] = list(self.opened_card.save_card()) + [self.stack_name.text()]
+            self.cards_list[num - 1] = self.opened_card.save_card()
+        elif is_new:
+            # Если пользователь закрыл окно новой пустой карточки без сохранения — удаляем заготовку
+            self.cards_list.pop()
         self.setup_data()
 
     def save_stack(self):
@@ -235,25 +347,29 @@ class EditStackWindow(QDialog):
             QMessageBox.warning(self, 'Ошибка', 'Вы не назвали стопку карточек!')
             return
 
-        if self.df.empty:
+        if not self.cards_list:
             QMessageBox.warning(
                 self, 'Ошибка', 'Вы не добавили ни одной карточки!'
             )
             return
 
-        self.df['source_file'] = current_name
-        if not self.data.empty:
-            self.data = self.data[self.data['source_file'] != self.name]
-        self.data = pd.concat([self.data, self.df], ignore_index=True)
+        # Если набор был переименован — удаляем старый ключ
+        if self.name and self.name != current_name and self.name in self.data:
+            del self.data[self.name]
+
+        self.data[current_name] = self.cards_list
         self.accept()
 
 
 class ChangeWindow(QWidget):
     card_saved = pyqtSignal()
 
-    def __init__(self, data):
+    def __init__(self, db: DatabaseManager, data: dict[str, list[dict]]):
         super().__init__()
-        self.data = data
+        self.db = db
+        self.data = {
+            k: [card.copy() for card in v] for k, v in data.items()
+        }
         self.setWindowTitle('Cards')
         self.resize(450, 500)
         layout = QVBoxLayout()
@@ -267,13 +383,11 @@ class ChangeWindow(QWidget):
         layout.addWidget(objects_title)
 
         self.stacks = QVBoxLayout()
-
         self.setup_data()
-
         layout.addLayout(self.stacks)
 
         self.save_but = QPushButton('Сохранить')
-        self.save_but.clicked.connect(self.save_files_changes)
+        self.save_but.clicked.connect(self.save_db_changes)
         layout.addWidget(self.save_but)
 
         self.setLayout(layout)
@@ -285,13 +399,12 @@ class ChangeWindow(QWidget):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
-        if not self.data.empty:
-            source_files = self.data['source_file'].dropna().unique()
-            for stack in source_files:
-                display_name = stack[:-4] if stack.endswith('.csv') else stack
-                temp = QPushButton(display_name)
+
+        if self.data:
+            for stack_name in self.data.keys():
+                temp = QPushButton(stack_name)
                 temp.clicked.connect(
-                    lambda checked, s=stack: self.open_edit_stack(s)
+                    lambda checked, s=stack_name: self.open_edit_stack(s)
                 )
                 self.stacks.addWidget(temp)
         else:
@@ -305,41 +418,38 @@ class ChangeWindow(QWidget):
             self.data = self.opened_stack.data
             self.setup_data()
 
-    def open_edit_stack(self, stack):
-        self.opened_stack = EditStackWindow(stack, self.data)
+    def open_edit_stack(self, stack_name: str):
+        self.opened_stack = EditStackWindow(stack_name, self.data)
         if self.opened_stack.exec():
             self.data = self.opened_stack.data
             self.setup_data()
 
-    def save_files_changes(self):
-        if not (self.data.empty):
-            source_files = np.unique(self.data['source_file'])
-            for filename in source_files:
-                file_df = self.data[self.data['source_file'] == filename].copy()
-                file_df = file_df.drop(columns=['source_file'])
-                save_name = (
-                    filename if filename.endswith('.csv') else f'{filename}.csv'
-                )
-                file_df.to_csv(CSV_FOLDER / save_name, index=False)
-        self.card_saved.emit()
-        self.close()
+    def save_db_changes(self):
+        try:
+            self.db.sync_all_stacks(self.data)
+            self.card_saved.emit()
+            self.close()
+        except sqlite3.Error as e:
+            QMessageBox.critical(
+                self, 'Ошибка базы данных', f'Не удалось сохранить изменения:\n{e}'
+            )
 
 
 class CardWindow(QWidget):
-    def __init__(self, card):
+    def __init__(self, card: dict):
         super().__init__()
-        self.num = card.num
-        self.file_path = card.image
-        self.text = str(card.card_text) if pd.notna(card.card_text) else ''
-        self.answ = card.true_answ
+        self.num = card['num']
+        self.file_path = card.get('image', '')
+        self.text = str(card.get('card_text', ''))
+        self.answ = card.get('true_answ', '')
         self.res = None
         self.out_answ = None
 
         layout = QVBoxLayout()
 
         self.img_label = ScalableImageLabel()
-        image = str(self.file_path).strip() if pd.notna(self.file_path) else ''
-        if image != '':
+        image = str(self.file_path).strip() if self.file_path else ''
+        if image:
             self.img_label.setPixmap(QPixmap(image))
         else:
             self.img_label.hide()
@@ -367,7 +477,7 @@ class CardWindow(QWidget):
 
         self.setLayout(layout)
 
-    def check(self, user, answ):
+    def check(self, user: QLineEdit, answ: str):
         user_text = user.text().strip().lower()
         correct_text = str(answ).strip().lower()
         if self.res is None:
@@ -388,10 +498,10 @@ class CardWindow(QWidget):
 
 
 class StackWindow(QWidget):
-    def __init__(self, stack, df):
+    def __init__(self, stack_name: str, cards_list: list[dict]):
         super().__init__()
-        self.df = df
-        self.name = stack
+        self.cards_list = cards_list
+        self.name = stack_name
         self.resize(500, 600)
         layout = QVBoxLayout()
 
@@ -401,14 +511,12 @@ class StackWindow(QWidget):
         self.head.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.head)
 
-        cards = QTabWidget()
+        cards_tabs = QTabWidget()
+        for card in self.cards_list:
+            temp = CardWindow(card)
+            cards_tabs.addTab(temp, f"Карточка №{card['num']}")
 
-        for card in df.itertuples():
-            self.temp = CardWindow(card)
-            cards.addTab(self.temp, f'Карточка №{card.num}')
-
-        layout.addWidget(cards)
-
+        layout.addWidget(cards_tabs)
         self.setLayout(layout)
 
 
@@ -419,7 +527,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle('Cards')
         self.resize(450, 500)
-        self.data = self.load_all_csv()
+        self.db = DatabaseManager(DB_PATH)
+        self.data = self.db.load_all_stacks()
 
         layout = QVBoxLayout()
 
@@ -443,16 +552,12 @@ class MainWindow(QMainWindow):
                 widget.setParent(None)
                 widget.deleteLater()
 
-        if not (self.data.empty):
-            source_files = np.unique(self.data['source_file'])
-            for stack in source_files:
-                display_name = (
-                    stack[:-4] if str(stack).endswith('.csv') else stack
-                )
-                temp = QPushButton(display_name)
+        if self.data:
+            for stack_name, cards_list in self.data.items():
+                temp = QPushButton(stack_name)
                 temp.clicked.connect(
-                    lambda checked, s=stack: self.open_stack(
-                        s, self.data[self.data['source_file'] == s].copy()
+                    lambda checked, s=stack_name, c=cards_list: self.open_stack(
+                        s, c
                     )
                 )
                 self.stacks.addWidget(temp)
@@ -462,28 +567,21 @@ class MainWindow(QMainWindow):
             self.stacks.addWidget(empty_label)
 
     def refresh_data(self):
-        self.data = self.load_all_csv()
+        self.data = self.db.load_all_stacks()
         self.setup_data()
 
-    def open_stack(self, stack, open_df):
-        self.opened_stack = StackWindow(stack, open_df)
+    def open_stack(self, stack_name: str, cards_list: list[dict]):
+        self.opened_stack = StackWindow(stack_name, cards_list)
         self.opened_stack.show()
 
-    def open_edit_w(self, edit_df):
-        self.edit_open = ChangeWindow(edit_df)
+    def open_edit_w(self, edit_data: dict[str, list[dict]]):
+        self.edit_open = ChangeWindow(self.db, edit_data)
         self.edit_open.card_saved.connect(self.refresh_data)
         self.edit_open.show()
 
-    def load_all_csv(self):
-        dfs = []
-        for file in CSV_FOLDER.glob('*.csv'):
-            df = pd.read_csv(file).assign(source_file=file.name)
-            dfs.append(df)
-        return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
-
-app = QApplication(sys.argv)
-window = MainWindow()
-window.show()
-
-app.exec()
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
