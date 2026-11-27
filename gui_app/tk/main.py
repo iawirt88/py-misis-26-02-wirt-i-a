@@ -1,18 +1,122 @@
-import sys
+import sqlite3
 from pathlib import Path
+from contextlib import closing
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import pandas as pd
-import numpy as np
 from PIL import Image, ImageTk
 
 BASE_DIR = Path(__file__).resolve().parent
+DATA_FOLDER = BASE_DIR / 'data'
+IMAGES_FOLDER = DATA_FOLDER / 'images'
+DB_PATH = DATA_FOLDER / 'cards.db'
 
-CSV_FOLDER = BASE_DIR / 'data' / 'cvs_files'
-IMAGES_FOLDER = BASE_DIR / 'data' / 'images'
-
-CSV_FOLDER.mkdir(parents=True, exist_ok=True)
+DATA_FOLDER.mkdir(parents=True, exist_ok=True)
 IMAGES_FOLDER.mkdir(parents=True, exist_ok=True)
+
+
+class DatabaseManager:
+    """СУБД-слой для управления наборами карточек в SQLite."""
+
+    def __init__(self, db_path: Path = DB_PATH):
+        self.db_path = db_path
+        self._init_db()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys = ON;')
+        conn.execute('PRAGMA journal_mode = WAL;')
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._get_connection()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS stacks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL UNIQUE
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cards (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        stack_id INTEGER NOT NULL,
+                        num INTEGER NOT NULL,
+                        card_text TEXT DEFAULT '',
+                        image TEXT DEFAULT '',
+                        true_answ TEXT NOT NULL,
+                        FOREIGN KEY (stack_id) REFERENCES stacks(id) ON DELETE CASCADE
+                    )
+                    """
+                )
+
+    def load_all_stacks(self) -> dict[str, list[dict]]:
+        """Возвращает словарь вида {'Название набора': [список словарей карточек]}."""
+        stacks_data: dict[str, list[dict]] = {}
+        with closing(self._get_connection()) as conn:
+            stacks = conn.execute(
+                'SELECT id, name FROM stacks ORDER BY id ASC'
+            ).fetchall()
+            for stack in stacks:
+                cards = conn.execute(
+                    """
+                    SELECT num, card_text, image, true_answ
+                    FROM cards
+                    WHERE stack_id = ?
+                    ORDER BY num ASC
+                    """,
+                    (stack['id'],),
+                ).fetchall()
+                stacks_data[stack['name']] = [dict(c) for c in cards]
+        return stacks_data
+
+    def sync_all_stacks(self, stacks_data: dict[str, list[dict]]) -> None:
+        """Атомарно синхронизирует состояние всех наборов в БД."""
+        with closing(self._get_connection()) as conn:
+            with conn:
+                existing_names = set(stacks_data.keys())
+                if existing_names:
+                    placeholders = ','.join('?' for _ in existing_names)
+                    conn.execute(
+                        f'DELETE FROM stacks WHERE name NOT IN ({placeholders})',
+                        tuple(existing_names),
+                    )
+                else:
+                    conn.execute('DELETE FROM stacks')
+
+                for stack_name, cards in stacks_data.items():
+                    conn.execute(
+                        'INSERT OR IGNORE INTO stacks (name) VALUES (?)',
+                        (stack_name,),
+                    )
+                    stack_row = conn.execute(
+                        'SELECT id FROM stacks WHERE name = ?', (stack_name,)
+                    ).fetchone()
+                    stack_id = stack_row['id']
+
+                    conn.execute(
+                        'DELETE FROM cards WHERE stack_id = ?', (stack_id,)
+                    )
+                    cards_to_insert = [
+                        (
+                            stack_id,
+                            idx + 1,
+                            card.get('card_text', ''),
+                            card.get('image', ''),
+                            card.get('true_answ', ''),
+                        )
+                        for idx, card in enumerate(cards)
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO cards (stack_id, num, card_text, image, true_answ)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        cards_to_insert,
+                    )
 
 
 class PlaceholderEntry(tk.Entry):
@@ -96,11 +200,11 @@ class ScalableImageLabel(tk.Frame):
 
 
 class EditCardWindow(tk.Toplevel):
-    def __init__(self, parent, name, num, df):
+    def __init__(self, parent, name: str, num: int, cards_list: list[dict]):
         super().__init__(parent)
         self.name = name
         self.number = num
-        self.df = df
+        self.cards_list = cards_list
         self.index = num - 1
         self.image_path = ''
         self.result = False
@@ -127,13 +231,11 @@ class EditCardWindow(tk.Toplevel):
         self.card_answ = PlaceholderEntry(self, placeholder='Ответ')
         self.card_answ.pack(fill='x', padx=10, pady=4)
 
+        current_card = self.cards_list[self.index]
         if (
-            pd.notna(self.df.at[self.index, 'card_text'])
-            and str(self.df.at[self.index, 'card_text']) != ''
-            or pd.notna(self.df.at[self.index, 'true_answ'])
-            and str(self.df.at[self.index, 'true_answ']) != ''
-            or pd.notna(self.df.at[self.index, 'image'])
-            and str(self.df.at[self.index, 'image']) != ''
+            current_card.get('card_text')
+            or current_card.get('true_answ')
+            or current_card.get('image')
         ):
             self.setup_data()
 
@@ -143,13 +245,14 @@ class EditCardWindow(tk.Toplevel):
         self.save_but.pack(fill='x', padx=10, pady=(4, 10))
 
     def setup_data(self):
-        text_val = self.df.at[self.index, 'card_text']
-        answ_val = self.df.at[self.index, 'true_answ']
-        self.card_text.setText(str(text_val) if pd.notna(text_val) else '')
-        self.card_answ.setText(str(answ_val) if pd.notna(answ_val) else '')
+        current_card = self.cards_list[self.index]
+        text_val = current_card.get('card_text', '')
+        answ_val = current_card.get('true_answ', '')
+        self.card_text.setText(str(text_val) if text_val else '')
+        self.card_answ.setText(str(answ_val) if answ_val else '')
 
-        saved_img = str(self.df.at[self.index, 'image'])
-        if pd.notna(self.df.at[self.index, 'image']) and saved_img != '':
+        saved_img = str(current_card.get('image', '')).strip()
+        if saved_img:
             self.image_path = saved_img
             if Path(saved_img).exists():
                 self.img_label.setPixmap(Image.open(saved_img))
@@ -180,8 +283,13 @@ class EditCardWindow(tk.Toplevel):
             return
         self.accept()
 
-    def save_card(self):
-        return [self.card_text.text(), self.image_path, self.card_answ.text()]
+    def save_card(self) -> dict:
+        return {
+            'num': self.number,
+            'card_text': self.card_text.text(),
+            'image': self.image_path,
+            'true_answ': self.card_answ.text(),
+        }
 
     def accept(self):
         self.result = True
@@ -193,21 +301,22 @@ class EditCardWindow(tk.Toplevel):
 
 
 class EditStackWindow(tk.Toplevel):
-    def __init__(self, parent, name='', data=None):
+    def __init__(
+        self, parent, name: str = '', data: dict[str, list[dict]] | None = None
+    ):
         super().__init__(parent)
         self.name = name
-        self.data = data.copy() if data is not None else pd.DataFrame()
-        if not self.data.empty:
-            self.df = (
-                self.data[self.data['source_file'] == name]
-                .copy()
-                .reset_index(drop=True)
-            )
-        else:
-            self.df = self.data.copy()
+        self.data = {
+            k: [card.copy() for card in v] for k, v in (data or {}).items()
+        }
+        self.cards_list = (
+            [card.copy() for card in self.data[name]]
+            if name and name in self.data
+            else []
+        )
 
         self.result = False
-        self.title('Новый набор')
+        self.title('Новый набор' if not name else f'Редактирование: {name}')
         self.geometry('450x500')
         self.transient(parent)
         self.grab_set()
@@ -215,10 +324,7 @@ class EditStackWindow(tk.Toplevel):
 
         self.stack_name = PlaceholderEntry(self, placeholder='Название набора')
         if self.name:
-            clean_name = (
-                self.name[:-4] if self.name.endswith('.csv') else self.name
-            )
-            self.stack_name.setText(clean_name)
+            self.stack_name.setText(self.name)
         self.stack_name.pack(fill='x', padx=10, pady=(10, 4))
 
         self.button_add = tk.Button(self, text='+', command=self.add_new_card)
@@ -227,7 +333,7 @@ class EditStackWindow(tk.Toplevel):
         self.cards = tk.Frame(self)
         self.cards.pack(fill='both', expand=True, padx=10, pady=4)
 
-        if not (self.df.empty):
+        if self.cards_list:
             self.setup_data()
 
         self.save_but = tk.Button(
@@ -239,16 +345,16 @@ class EditStackWindow(tk.Toplevel):
         for widget in self.cards.winfo_children():
             widget.destroy()
 
-        self.df = self.df.reset_index(drop=True)
-        self.n = len(self.df)
-        for index, _ in self.df.iterrows():
+        self.n = len(self.cards_list)
+        for index, card in enumerate(self.cards_list):
             num = index + 1
-            self.temp = tk.Button(
+            card['num'] = num
+            temp = tk.Button(
                 self.cards,
                 text=str(num),
                 command=lambda n=num: self.open_card(n),
             )
-            self.temp.pack(fill='x', pady=2)
+            temp.pack(fill='x', pady=2)
 
     def add_new_card(self):
         self.n += 1
@@ -258,17 +364,17 @@ class EditStackWindow(tk.Toplevel):
             'image': '',
             'true_answ': '',
         }
-        self.df = pd.concat([self.df, pd.DataFrame([card])], ignore_index=True)
-        self.open_card(self.n)
+        self.cards_list.append(card)
+        self.open_card(self.n, is_new=True)
 
-    def open_card(self, num):
+    def open_card(self, num: int, is_new: bool = False):
         self.opened_card = EditCardWindow(
-            self, self.stack_name.text(), num, self.df
+            self, self.stack_name.text(), num, self.cards_list
         )
         if self.opened_card.exec():
-            self.df.loc[
-                num - 1, ['card_text', 'image', 'true_answ', 'source_file']
-            ] = list(self.opened_card.save_card()) + [self.stack_name.text()]
+            self.cards_list[num - 1] = self.opened_card.save_card()
+        elif is_new:
+            self.cards_list.pop()
         self.setup_data()
 
     def save_stack(self):
@@ -280,16 +386,16 @@ class EditStackWindow(tk.Toplevel):
             )
             return
 
-        if self.df.empty:
+        if not self.cards_list:
             messagebox.showwarning(
                 'Ошибка', 'Вы не добавили ни одной карточки!', parent=self
             )
             return
 
-        self.df['source_file'] = current_name
-        if not self.data.empty:
-            self.data = self.data[self.data['source_file'] != self.name]
-        self.data = pd.concat([self.data, self.df], ignore_index=True)
+        if self.name and self.name != current_name and self.name in self.data:
+            del self.data[self.name]
+
+        self.data[current_name] = self.cards_list
         self.accept()
 
     def accept(self):
@@ -302,9 +408,18 @@ class EditStackWindow(tk.Toplevel):
 
 
 class ChangeWindow(tk.Toplevel):
-    def __init__(self, parent, data, card_saved=None):
+    def __init__(
+        self,
+        parent,
+        db: DatabaseManager,
+        data: dict[str, list[dict]],
+        card_saved=None,
+    ):
         super().__init__(parent)
-        self.data = data
+        self.db = db
+        self.data = {
+            k: [card.copy() for card in v] for k, v in data.items()
+        }
         self.card_saved = card_saved
         self.title('Cards')
         self.geometry('450x500')
@@ -321,7 +436,7 @@ class ChangeWindow(tk.Toplevel):
         self.setup_data()
 
         self.save_but = tk.Button(
-            self, text='Сохранить', command=self.save_files_changes
+            self, text='Сохранить', command=self.save_db_changes
         )
         self.save_but.pack(fill='x', padx=10, pady=(4, 10))
 
@@ -329,14 +444,12 @@ class ChangeWindow(tk.Toplevel):
         for widget in self.stacks.winfo_children():
             widget.destroy()
 
-        if not self.data.empty:
-            source_files = self.data['source_file'].dropna().unique()
-            for stack in source_files:
-                display_name = stack[:-4] if stack.endswith('.csv') else stack
+        if self.data:
+            for stack_name in self.data.keys():
                 temp = tk.Button(
                     self.stacks,
-                    text=display_name,
-                    command=lambda s=stack: self.open_edit_stack(s),
+                    text=stack_name,
+                    command=lambda s=stack_name: self.open_edit_stack(s),
                 )
                 temp.pack(fill='x', pady=2)
         else:
@@ -351,39 +464,38 @@ class ChangeWindow(tk.Toplevel):
             self.data = self.opened_stack.data
             self.setup_data()
 
-    def open_edit_stack(self, stack):
-        self.opened_stack = EditStackWindow(self, stack, self.data)
+    def open_edit_stack(self, stack_name: str):
+        self.opened_stack = EditStackWindow(self, stack_name, self.data)
         if self.opened_stack.exec():
             self.data = self.opened_stack.data
             self.setup_data()
 
-    def save_files_changes(self):
-        if not (self.data.empty):
-            source_files = np.unique(self.data['source_file'])
-            for filename in source_files:
-                file_df = self.data[self.data['source_file'] == filename].copy()
-                file_df = file_df.drop(columns=['source_file'])
-                save_name = (
-                    filename if filename.endswith('.csv') else f'{filename}.csv'
-                )
-                file_df.to_csv(CSV_FOLDER / save_name, index=False)
-        if self.card_saved:
-            self.card_saved()
-        self.destroy()
+    def save_db_changes(self):
+        try:
+            self.db.sync_all_stacks(self.data)
+            if self.card_saved:
+                self.card_saved()
+            self.destroy()
+        except sqlite3.Error as e:
+            messagebox.showerror(
+                'Ошибка базы данных',
+                f'Не удалось сохранить изменения:\n{e}',
+                parent=self,
+            )
 
 
 class CardWindow(tk.Frame):
-    def __init__(self, parent, card):
+    def __init__(self, parent, card: dict):
         super().__init__(parent)
-        self.num = card.num
-        self.file_path = card.image
-        self.text = str(card.card_text) if pd.notna(card.card_text) else ''
-        self.answ = card.true_answ
+        self.num = card['num']
+        self.file_path = card.get('image', '')
+        self.text = str(card.get('card_text', ''))
+        self.answ = card.get('true_answ', '')
         self.res = None
         self.out_answ = None
 
         self.img_label = ScalableImageLabel(self)
-        image = str(self.file_path).strip() if pd.notna(self.file_path) else ''
+        image = str(self.file_path).strip() if self.file_path else ''
         if image != '' and Path(image).exists():
             self.img_label.setPixmap(Image.open(image))
             self.img_label.pack(fill='both', expand=True, padx=10, pady=4)
@@ -408,7 +520,7 @@ class CardWindow(tk.Frame):
         )
         self.to_know_answ_but.pack(fill='x', padx=10, pady=4)
 
-    def check(self, user, answ):
+    def check(self, user: PlaceholderEntry, answ: str):
         user_text = user.text().strip().lower()
         correct_text = str(answ).strip().lower()
         if self.res is None:
@@ -427,10 +539,10 @@ class CardWindow(tk.Frame):
 
 
 class StackWindow(tk.Toplevel):
-    def __init__(self, parent, stack, df):
+    def __init__(self, parent, stack_name: str, cards_list: list[dict]):
         super().__init__(parent)
-        self.df = df
-        self.name = stack
+        self.cards_list = cards_list
+        self.name = stack_name
         self.geometry('500x600')
         self.title(self.name)
 
@@ -440,9 +552,9 @@ class StackWindow(tk.Toplevel):
         cards = ttk.Notebook(self)
         cards.pack(fill='both', expand=True, padx=10, pady=(4, 10))
 
-        for card in df.itertuples():
-            self.temp = CardWindow(cards, card)
-            cards.add(self.temp, text=f'Карточка №{card.num}')
+        for card in self.cards_list:
+            temp = CardWindow(cards, card)
+            cards.add(temp, text=f"Карточка №{card['num']}")
 
 
 class MainWindow(tk.Tk):
@@ -450,7 +562,8 @@ class MainWindow(tk.Tk):
         super().__init__()
         self.title('Cards')
         self.geometry('450x500')
-        self.data = self.load_all_csv()
+        self.db = DatabaseManager(DB_PATH)
+        self.data = self.db.load_all_stacks()
 
         change_w_but = tk.Button(
             self, text='Изменить', command=lambda: self.open_edit_w(self.data)
@@ -465,17 +578,13 @@ class MainWindow(tk.Tk):
         for widget in self.stacks.winfo_children():
             widget.destroy()
 
-        if not (self.data.empty):
-            source_files = np.unique(self.data['source_file'])
-            for stack in source_files:
-                display_name = (
-                    stack[:-4] if str(stack).endswith('.csv') else stack
-                )
+        if self.data:
+            for stack_name, cards_list in self.data.items():
                 temp = tk.Button(
                     self.stacks,
-                    text=display_name,
-                    command=lambda s=stack: self.open_stack(
-                        s, self.data[self.data['source_file'] == s].copy()
+                    text=stack_name,
+                    command=lambda s=stack_name, c=cards_list: self.open_stack(
+                        s, c
                     ),
                 )
                 temp.pack(fill='x', pady=2)
@@ -486,24 +595,18 @@ class MainWindow(tk.Tk):
             empty_label.pack(fill='x', pady=10)
 
     def refresh_data(self):
-        self.data = self.load_all_csv()
+        self.data = self.db.load_all_stacks()
         self.setup_data()
 
-    def open_stack(self, stack, open_df):
-        self.opened_stack = StackWindow(self, stack, open_df)
+    def open_stack(self, stack_name: str, cards_list: list[dict]):
+        self.opened_stack = StackWindow(self, stack_name, cards_list)
 
-    def open_edit_w(self, edit_df):
+    def open_edit_w(self, edit_data: dict[str, list[dict]]):
         self.edit_open = ChangeWindow(
-            self, edit_df, card_saved=self.refresh_data
+            self, self.db, edit_data, card_saved=self.refresh_data
         )
 
-    def load_all_csv(self):
-        dfs = []
-        for file in CSV_FOLDER.glob('*.csv'):
-            df = pd.read_csv(file).assign(source_file=file.name)
-            dfs.append(df)
-        return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
-
-window = MainWindow()
-window.mainloop()
+if __name__ == '__main__':
+    window = MainWindow()
+    window.mainloop()
